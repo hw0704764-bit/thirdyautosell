@@ -87,6 +87,11 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static int homeIntervalMin = 15;
     static int homeWaitSec = 5;
 
+    // auto pay
+    static boolean autoPay = false;
+    static String payCommand = "pay PlayerName 1000";
+    static int payIntervalMin = 30;
+
     // ---- state ----
     enum State { IDLE, WAIT_GUI, FILLING, CONFIRM, CLOSING }
     static State state = State.IDLE;
@@ -108,6 +113,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
     // home state
     static long nextHome = 0;
+
+    // pay state
+    static long nextPay = 0;
 
     // ---- stats ----
     static long startClock = 0;
@@ -171,6 +179,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     lastTickAt = 0;
                     schedule();
                     nextHome = System.currentTimeMillis() + homeIntervalMin * 60_000L;
+                    nextPay = System.currentTimeMillis() + payIntervalMin * 60_000L;
                     if (client.inGameHud != null) {
                         client.inGameHud.getChatHud().addMessage(Text.literal(
                                 "[thirdyAUTOSELL] loaded. " + keyName(openKey) + " = menu, "
@@ -432,6 +441,13 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     return;
                 }
 
+                if (autoPay && now >= nextPay) {
+                    mc.getNetworkHandler().sendChatCommand(payCommand);
+                    nextPay = now + payIntervalMin * 60_000L;
+                    nextRun = Math.max(nextRun, now + 1000L);
+                    return;
+                }
+
                 if (now < nextRun) return;
 
                 if (pendingCheck) {
@@ -581,6 +597,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         lines.add(new HudLine("Ping: " + (ping < 0 ? "--" : ping + "ms"), pingColor(ping)));
         lines.add(new HudLine("TPS: " + (t < 0 ? "--" : String.format("%.1f", t)), tpsColor(t)));
         lines.add(new HudLine(autoHome ? "Home in: " + fmtTime(nextHome - now) : "Home: OFF", GRAY));
+        lines.add(new HudLine(autoPay ? "Pay in: " + fmtTime(nextPay - now) : "Pay: OFF", GRAY));
         lines.add(new HudLine("Reconnects: " + reconnectAttempts, GRAY));
 
         // no background box and no side bar anymore - text only
@@ -598,6 +615,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         if (value && !enabled) {
             if (startClock == 0) startClock = now;
             nextHome = now + homeIntervalMin * 60_000L;
+            nextPay = now + payIntervalMin * 60_000L;
             lastTickAt = 0;
         } else if (!value && enabled) {
             reconnectPending = false;
@@ -787,6 +805,18 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             y += 36;
             addDrawableChild(new IntSlider(cx, y, cw, 20, "Pause selling after /home", 0, 30, false, homeWaitSec,
                     v -> homeWaitSec = v, v -> v + "s"));
+
+            // auto pay
+            y += 30;
+            labels.add(new Label("Pay command (no slash)", cx, y));
+            field(cx, y + 11, cw, 128, payCommand, s -> payCommand = s.replaceFirst("^/", "").trim());
+            y += 36;
+            toggle(cx, y, half, "Auto pay", () -> autoPay, v -> {
+                autoPay = v;
+                nextPay = System.currentTimeMillis() + payIntervalMin * 60_000L;
+            });
+            addDrawableChild(new IntSlider(colR, y, half, 20, "Every", 1, 240, false, payIntervalMin,
+                    v -> payIntervalMin = v, v -> v + " min"));
         }
 
         private void buildPerformance() {
@@ -1052,6 +1082,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         p.setProperty("homeCommand", homeCommand);
         p.setProperty("homeIntervalMin", String.valueOf(homeIntervalMin));
         p.setProperty("homeWaitSec", String.valueOf(homeWaitSec));
+        p.setProperty("autoPay", String.valueOf(autoPay));
+        p.setProperty("payCommand", payCommand);
+        p.setProperty("payIntervalMin", String.valueOf(payIntervalMin));
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, "thirdyAUTOSELL config");
         } catch (IOException e) { e.printStackTrace(); }
@@ -1075,34 +1108,4 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             try (InputStream in = Files.newInputStream(configFile())) { p.load(in); }
         } catch (IOException e) { e.printStackTrace(); return; }
 
-        command = p.getProperty("command", command).replaceFirst("^/", "");
-        minPauseMs = clamp(getInt(p, "minPauseMs", minPauseMs), 1, 1_000_000);
-        maxPauseMs = clamp(getInt(p, "maxPauseMs", maxPauseMs), 1, 1_000_000);
-        itemsPerBatch = clamp(getInt(p, "itemsPerBatch", itemsPerBatch), 1, 10);
-        placeDelayMs = clamp(getInt(p, "placeDelayMs", placeDelayMs), 1, 10_000);
-        confirmDelayMs = clamp(getInt(p, "confirmDelayMs", confirmDelayMs), 1, 5_000);
-        closeDelayMs = clamp(getInt(p, "closeDelayMs", closeDelayMs), 1, 5_000);
-        requiredSlots = clamp(getInt(p, "requiredSlots", requiredSlots), 1, 36);
-        stuckLimit = clamp(getInt(p, "stuckLimit", stuckLimit), 1, 20);
-        confirmKeyword = p.getProperty("confirmKeyword", confirmKeyword);
-        confirmSlot = getInt(p, "confirmSlot", confirmSlot);
-        moneyKeyword = p.getProperty("moneyKeyword", moneyKeyword);
-        randomPick = getBool(p, "randomPick", randomPick);
-        includeHotbar = getBool(p, "includeHotbar", includeHotbar);
-        requireFullInv = getBool(p, "requireFullInv", requireFullInv);
-        sellUntilEmpty = getBool(p, "sellUntilEmpty", sellUntilEmpty);
-        onlyWhenInvHasItems = getBool(p, "onlyWhenInvHasItems", onlyWhenInvHasItems);
-        pauseWhenScreenOpen = getBool(p, "pauseWhenScreenOpen", pauseWhenScreenOpen);
-        countActionBar = getBool(p, "countActionBar", countActionBar);
-        moneyNeedSymbol = getBool(p, "moneyNeedSymbol", moneyNeedSymbol);
-        showHud = getBool(p, "showHud", showHud);
-        hideDrops = getBool(p, "hideDrops", hideDrops);
-        hideExplosions = getBool(p, "hideExplosions", hideExplosions);
-        autoReconnect = getBool(p, "autoReconnect", autoReconnect);
-        reconnectDelaySec = clamp(getInt(p, "reconnectDelaySec", reconnectDelaySec), 1, 120);
-        autoHome = getBool(p, "autoHome", autoHome);
-        homeCommand = p.getProperty("homeCommand", homeCommand).replaceFirst("^/", "");
-        homeIntervalMin = clamp(getInt(p, "homeIntervalMin", homeIntervalMin), 1, 120);
-        homeWaitSec = clamp(getInt(p, "homeWaitSec", homeWaitSec), 0, 30);
-    }
-}
+        command = p.getPro... (3 KB left)
