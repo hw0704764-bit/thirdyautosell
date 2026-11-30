@@ -43,8 +43,8 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static String command = "sell";
     static int minPauseMs = 2000;         // pause between sell cycles (1ms - 1,000,000ms = 1000s)
     static int maxPauseMs = 4000;
-    static int itemsPerBatch = 2;         // items moved per batch (2 = dalawa-dalawa)
-    static int placeDelayMs = 750;        // delay between each batch placed in the sell GUI
+    static int itemsPerBatch = 3;         // items placed per batch (1 - 10, adjustable in settings)
+    static int placeDelayMs = 750;        // delay between each batch placed in the sell GUI (1ms - 10s)
     static int confirmDelayMs = 120;      // wait before clicking confirm
     static int closeDelayMs = 120;        // wait before closing the GUI
     static int requiredSlots = 36;        // slots that must be full before selling (1 - 36)
@@ -319,7 +319,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     return;
                 }
 
-                int perBatch = Math.max(1, itemsPerBatch);
+                int perBatch = Math.max(1, Math.min(10, itemsPerBatch));
                 int done = 0;
                 while (done < perBatch && !candidates.isEmpty()) {
                     int idx = randomPick ? RNG.nextInt(candidates.size()) : 0;
@@ -328,7 +328,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     done++;
                     clicksThisCycle++;
                 }
-                actionAt = now + placeDelayMs;
+                actionAt = now + Math.max(1, placeDelayMs);   // place speed
             }
             case CONFIRM -> {
                 if (!(mc.currentScreen instanceof GenericContainerScreen gcs)) {
@@ -390,7 +390,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         } else {
             status = switch (state) {
                 case WAIT_GUI -> "Opening sell menu...";
-                case FILLING -> "Placing items...";
+                case FILLING -> "Placing " + Math.max(1, Math.min(10, itemsPerBatch)) + "/batch @ " + fmtPause(placeDelayMs);
                 case CONFIRM -> "Confirming...";
                 default -> "Finishing...";
             };
@@ -488,7 +488,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             int fullW = cw * 2 + gap;
             int lx = width / 2 - fullW / 2;
             int rx = lx + cw + gap;
-            int y = height / 2 - 100;
+            int y = height / 2 - 112;
 
             toggleBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 setEnabled(MinecraftClient.getInstance(), !enabled);
@@ -504,44 +504,47 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             addDrawableChild(new PauseSlider(lx, y + 62, cw, 20, true));
             addDrawableChild(new PauseSlider(rx, y + 62, cw, 20, false));
 
-            addDrawableChild(new SlotSlider(lx, y + 88, fullW, 20));
+            addDrawableChild(new SlotSlider(lx, y + 88, cw, 20));
+            addDrawableChild(new BatchSlider(rx, y + 88, cw, 20));
+
+            addDrawableChild(new PlaceSlider(lx, y + 114, fullW, 20));
 
             fullBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 requireFullInv = !requireFullInv;
                 refresh();
-            }).dimensions(lx, y + 114, cw, 20).build());
+            }).dimensions(lx, y + 140, cw, 20).build());
 
             drainBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 sellUntilEmpty = !sellUntilEmpty;
                 refresh();
-            }).dimensions(rx, y + 114, cw, 20).build());
+            }).dimensions(rx, y + 140, cw, 20).build());
 
             invBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 onlyWhenInvHasItems = !onlyWhenInvHasItems;
                 refresh();
-            }).dimensions(lx, y + 138, cw, 20).build());
+            }).dimensions(lx, y + 164, cw, 20).build());
 
             randBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 randomPick = !randomPick;
                 refresh();
-            }).dimensions(rx, y + 138, cw, 20).build());
+            }).dimensions(rx, y + 164, cw, 20).build());
 
             reconBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 autoReconnect = !autoReconnect;
                 refresh();
-            }).dimensions(lx, y + 162, cw, 20).build());
+            }).dimensions(lx, y + 188, cw, 20).build());
 
             homeBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 autoHome = !autoHome;
                 nextHome = System.currentTimeMillis() + homeIntervalMin * 60_000L;
                 refresh();
-            }).dimensions(rx, y + 162, cw, 20).build());
+            }).dimensions(rx, y + 188, cw, 20).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Reset stats"), b -> resetStats())
-                    .dimensions(lx, y + 186, cw, 20).build());
+                    .dimensions(lx, y + 212, cw, 20).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> close())
-                    .dimensions(rx, y + 186, cw, 20).build());
+                    .dimensions(rx, y + 212, cw, 20).build());
             refresh();
         }
 
@@ -558,8 +561,8 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         @Override
         public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
             super.render(ctx, mouseX, mouseY, delta);
-            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 118, 0xFFFFD866);
-            ctx.drawTextWithShadow(textRenderer, "Sell command (no slash):", width / 2 - 155, height / 2 - 75, 0xFFAAAAAA);
+            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 130, 0xFFFFD866);
+            ctx.drawTextWithShadow(textRenderer, "Sell command (no slash):", width / 2 - 155, height / 2 - 87, 0xFFAAAAAA);
         }
 
         @Override
@@ -603,6 +606,34 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
     }
 
+    // Log-scale slider: 1ms to 10,000ms (10 seconds) - how fast items are placed in the sell GUI
+    static class PlaceSlider extends SliderWidget {
+        static final int MAX_MS = 10_000;
+
+        PlaceSlider(int x, int y, int w, int h) {
+            super(x, y, w, h, Text.empty(), toSlider(placeDelayMs));
+            updateMessage();
+        }
+
+        static double toSlider(int ms) {
+            ms = Math.max(1, Math.min(MAX_MS, ms));
+            return Math.log10(ms) / 4.0;
+        }
+
+        int val() {
+            long ms = Math.round(Math.pow(10, value * 4.0));
+            return (int) Math.max(1, Math.min(MAX_MS, ms));
+        }
+
+        @Override
+        protected void updateMessage() {
+            setMessage(Text.literal("Place speed (delay per batch): " + fmtPause(val())));
+        }
+
+        @Override
+        protected void applyValue() { placeDelayMs = val(); }
+    }
+
     // Slider: 1 to 36 slots that must be full before selling
     static class SlotSlider extends SliderWidget {
         SlotSlider(int x, int y, int w, int h) {
@@ -614,11 +645,29 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         @Override
         protected void updateMessage() {
-            setMessage(Text.literal("Sell when slots full: " + val() + "/36"));
+            setMessage(Text.literal("Sell at slots: " + val() + "/36"));
         }
 
         @Override
         protected void applyValue() { requiredSlots = val(); }
+    }
+
+    // Slider: 1 to 10 items placed per batch
+    static class BatchSlider extends SliderWidget {
+        BatchSlider(int x, int y, int w, int h) {
+            super(x, y, w, h, Text.empty(), (Math.max(1, Math.min(10, itemsPerBatch)) - 1) / 9.0);
+            updateMessage();
+        }
+
+        int val() { return 1 + (int) Math.round(value * 9); }
+
+        @Override
+        protected void updateMessage() {
+            setMessage(Text.literal("Items per batch: " + val() + "/10"));
+        }
+
+        @Override
+        protected void applyValue() { itemsPerBatch = val(); }
     }
 
     // ---------------- Config ----------------
