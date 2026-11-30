@@ -9,7 +9,6 @@ import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.screen.DisconnectedScreen;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
@@ -23,6 +22,8 @@ import net.minecraft.client.network.ServerAddress;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.ItemEntity;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
@@ -34,6 +35,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -66,10 +68,14 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static boolean onlyWhenInvHasItems = true;
     static boolean pauseWhenScreenOpen = true;
 
-    // money tracking options (NEW)
-    static boolean countActionBar = true;   // many servers show "You sold ... for $X" in the action bar
-    static boolean moneyNeedSymbol = true;  // true = amount must have $ (or other currency symbol)
+    // money tracking options
+    static boolean countActionBar = true;
+    static boolean moneyNeedSymbol = true;
     static boolean showHud = true;
+
+    // performance (client side only)
+    static boolean hideDrops = true;                 // remove dropped items from the client
+    public static boolean hideExplosions = true;     // read by the particle mixin
 
     // auto reconnect
     static boolean autoReconnect = true;
@@ -105,28 +111,28 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
     // ---- stats ----
     static long startClock = 0;
-    static long runMs = 0;
-    static long runStart = 0;
+    static long activeMs = 0;      // time the macro was really running IN the server (no disconnect time)
+    static long lastTickAt = 0;
     static double totalMoney = 0;
     static int moneyHits = 0;
 
     // $ / peso / euro / pound amounts, with optional k/m/b/t suffix
     static final Pattern MONEY = Pattern.compile(
             "[$\\u20B1\\u20AC\\u00A3]\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*([kKmMbBtT]?)(?![a-zA-Z])");
-    // same but without needing a currency symbol
     static final Pattern NUMBER = Pattern.compile(
             "([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*([kKmMbBtT]?)(?![a-zA-Z])");
 
-    // debug info shown in the Money tab so you can tune the keywords
+    // debug info shown in the Money tab
     static String lastMoneyMsg = "-";
     static String lastDollarMsg = "-";
-    static String lastOverlay = "";
-    static long lastOverlayAt = 0;
+    static String lastRaw = "";
+    static long lastRawAt = 0;
 
     // ---- server info (ping / tps) ----
     static volatile long lastTimePacket = 0;
     static volatile double tps = 20.0;
     static volatile boolean tpsKnown = false;
+    static final ArrayDeque<Long> timeSamples = new ArrayDeque<>();
 
     static KeyBinding openKey, toggleKey;
     static final KeyBinding.Category CATEGORY =
@@ -148,7 +154,6 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
         HudRenderCallback.EVENT.register(this::renderHud);
 
-        // read server messages (chat AND action bar) to track money earned
         ClientReceiveMessageEvents.GAME.register((message, overlay) ->
                 onServerMessage(message.getString(), overlay));
 
@@ -160,8 +165,10 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     draining = false;
                     pendingCheck = false;
                     lastTimePacket = 0;
+                    timeSamples.clear();
                     tpsKnown = false;
                     tps = 20.0;
+                    lastTickAt = 0;
                     schedule();
                     nextHome = System.currentTimeMillis() + homeIntervalMin * 60_000L;
                     if (client.inGameHud != null) {
@@ -173,6 +180,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             state = State.IDLE;
+            lastTickAt = 0;
             if (autoReconnect && enabled && lastServer != null) {
                 reconnectPending = true;
                 reconnectAt = System.currentTimeMillis() + reconnectDelaySec * 1000L;
@@ -185,24 +193,41 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     }
 
     // ---------------- Server info ----------------
-    /** Called by the mixin every time the server sends a time update (once per 20 server ticks). */
+    /**
+     * Called by the mixin every time the server sends a time update (once per 20 server ticks).
+     * FIX: the packet handler can run on the network thread AND the main thread, so the old code got
+     * two calls per packet and the TPS was always wrong (stuck at 20). Now only the main thread counts,
+     * and the TPS is averaged over the last ~12 packets instead of a single noisy sample.
+     */
     public static void onTimeUpdate() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc == null || !mc.isOnThread()) return;
+
         long now = System.currentTimeMillis();
         if (lastTimePacket != 0) {
-            long elapsed = now - lastTimePacket;
-            if (elapsed > 0) {
-                double sample = Math.min(20.0, 20_000.0 / elapsed);
-                tps = tpsKnown ? tps * 0.7 + sample * 0.3 : sample;
+            long gap = now - lastTimePacket;
+            if (gap < 300) return;                    // duplicate call for the same packet
+            if (gap > 10_000) timeSamples.clear();    // world change / long freeze -> start over
+        }
+        lastTimePacket = now;
+
+        timeSamples.addLast(now);
+        while (timeSamples.size() > 12) timeSamples.removeFirst();
+
+        if (timeSamples.size() >= 3) {
+            long span = timeSamples.getLast() - timeSamples.getFirst();
+            int intervals = timeSamples.size() - 1;   // every interval = 20 server ticks = 1000 ms at 20 TPS
+            if (span > 0) {
+                tps = Math.min(20.0, 20_000.0 * intervals / span);
                 tpsKnown = true;
             }
         }
-        lastTimePacket = now;
     }
 
     static double currentTps() {
         if (!tpsKnown) return -1;
         long since = System.currentTimeMillis() - lastTimePacket;
-        if (since > 2500) return Math.min(tps, 20_000.0 / since); // server stopped sending = lagging
+        if (since > 3000) return Math.min(tps, 20_000.0 / since); // server stopped sending = lagging
         return tps;
     }
 
@@ -229,23 +254,38 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         return t >= 19 ? GREEN : t >= 15 ? YELLOW : RED;
     }
 
+    // ---------------- Performance (client side) ----------------
+    /** Removes dropped items from the CLIENT world only. The server is not touched (you can still pick them up). */
+    private static void removeDroppedItems(MinecraftClient mc) {
+        if (mc.world == null) return;
+        List<Integer> ids = null;
+        for (Entity e : mc.world.getEntities()) {
+            if (e instanceof ItemEntity) {
+                if (ids == null) ids = new ArrayList<>();
+                ids.add(e.getId());
+            }
+        }
+        if (ids == null) return;
+        for (int id : ids) mc.world.removeEntity(id, Entity.RemovalReason.DISCARDED);
+    }
+
     // ---------------- Money tracking ----------------
     static void onServerMessage(String rawIn, boolean overlay) {
         if (!enabled) return;
-        String raw = rawIn.replaceAll("\u00A7.", "");   // strip leftover color codes
+        String raw = rawIn.replaceAll("\u00A7.", "");
         long now = System.currentTimeMillis();
 
-        if (overlay) {
-            if (!countActionBar) return;
-            // servers often re-send the same action bar message for a few seconds - count it once
-            if (raw.equals(lastOverlay) && now - lastOverlayAt < 1500) { lastOverlayAt = now; return; }
-            lastOverlay = raw;
-            lastOverlayAt = now;
-        }
+        if (overlay && !countActionBar) return;
+
+        // FIX: servers re-send the same chat / action bar line, which counted the same sale 2-3x
+        // and made the avg/hour too high. Same text inside the window = counted once.
+        long window = overlay ? 3000 : 1000;
+        if (raw.equals(lastRaw) && now - lastRawAt < window) { lastRawAt = now; return; }
+        lastRaw = raw;
+        lastRawAt = now;
 
         boolean hasSymbol = MONEY.matcher(raw).find();
 
-        // find the earliest keyword position
         String lower = raw.toLowerCase();
         int kwAt = -1;
         for (String k : moneyKeyword.toLowerCase().split(",")) {
@@ -255,11 +295,10 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             if (i >= 0 && (kwAt < 0 || i < kwAt)) kwAt = i;
         }
         if (kwAt < 0) {
-            if (hasSymbol) lastDollarMsg = raw;     // had money but no keyword -> shown in Money tab
+            if (hasSymbol) lastDollarMsg = raw;
             return;
         }
 
-        // prefer the amount that comes AFTER the keyword (so "Balance: $5,000 | Sold $100" counts $100)
         Matcher m = MONEY.matcher(raw);
         boolean found = m.find(kwAt) || m.find(0);
         if (!found && !moneyNeedSymbol) {
@@ -286,8 +325,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         } catch (NumberFormatException ignored) { }
     }
 
+    /** Runtime = only the time the macro was ON while connected (disconnect / reconnect time is not counted). */
     static long currentRunMs() {
-        return runMs + (enabled ? System.currentTimeMillis() - runStart : 0);
+        return activeMs;
     }
 
     static String fmtMoney(double v) {
@@ -311,14 +351,14 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
     static String avgPerHour() {
         long ms = currentRunMs();
-        if (ms < 30_000) return "calculating...";
-        return fmtMoney(totalMoney / (ms / 3_600_000.0)) + "/hr";
+        if (ms < 10_000) return "calculating...";
+        return fmtMoney(totalMoney * 3_600_000.0 / ms) + "/hr";
     }
 
     static void resetStats() {
         long now = System.currentTimeMillis();
-        runMs = 0;
-        runStart = now;
+        activeMs = 0;
+        lastTickAt = 0;
         startClock = enabled ? now : 0;
         totalMoney = 0;
         moneyHits = 0;
@@ -326,6 +366,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         reconnectAttempts = 0;
         lastMoneyMsg = "-";
         lastDollarMsg = "-";
+        lastRaw = "";
     }
 
     // ---------------- Auto reconnect ----------------
@@ -334,7 +375,6 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         if (mc.world != null) return;
         if (mc.currentScreen instanceof ConnectScreen) return;
 
-        // you quit by yourself (title / server list) -> do NOT reconnect
         if (mc.currentScreen instanceof TitleScreen || mc.currentScreen instanceof MultiplayerScreen) {
             reconnectPending = false;
             return;
@@ -362,12 +402,25 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         if (mc.player == null || mc.getNetworkHandler() == null || mc.interactionManager == null) {
             state = State.IDLE;
+            lastTickAt = 0;
             handleReconnect(mc);
             return;
         }
-        if (!enabled) { state = State.IDLE; return; }
+
+        // no-lag: drop the item entities on the client (works even when the macro is OFF)
+        if (hideDrops && mc.world != null && mc.player.age % 2 == 0) removeDroppedItems(mc);
+
+        if (!enabled) { state = State.IDLE; lastTickAt = 0; return; }
 
         long now = System.currentTimeMillis();
+
+        // runtime counter (only counts while in the server)
+        if (lastTickAt != 0) {
+            long d = now - lastTickAt;
+            if (d > 0 && d < 2000) activeMs += d;
+        }
+        lastTickAt = now;
+
         switch (state) {
             case IDLE -> {
                 if (pauseWhenScreenOpen && mc.currentScreen != null) return;
@@ -530,18 +583,12 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         lines.add(new HudLine(autoHome ? "Home in: " + fmtTime(nextHome - now) : "Home: OFF", GRAY));
         lines.add(new HudLine("Reconnects: " + reconnectAttempts, GRAY));
 
-        int w = Math.max(tr.getWidth("thirdyAUTOSELL"), tr.getWidth(ipLine));
-        for (HudLine l : lines) w = Math.max(w, tr.getWidth(l.text()));
-        w += 14;
-        int h = 30 + lines.size() * 12;
-
-        ctx.fill(4, 4, 4 + w, 4 + h, 0xAA000000);
-        ctx.fill(4, 4, 6, 4 + h, GREEN);
-        ctx.drawTextWithShadow(tr, "thirdyAUTOSELL", 11, 8, GREEN);
-        ctx.drawTextWithShadow(tr, ipLine, 11, 20, AQUA);
-        int y = 34;
+        // no background box and no side bar anymore - text only
+        ctx.drawTextWithShadow(tr, "thirdyAUTOSELL", 6, 6, GREEN);
+        ctx.drawTextWithShadow(tr, ipLine, 6, 18, AQUA);
+        int y = 32;
         for (HudLine l : lines) {
-            ctx.drawTextWithShadow(tr, l.text(), 11, y, l.color());
+            ctx.drawTextWithShadow(tr, l.text(), 6, y, l.color());
             y += 12;
         }
     }
@@ -549,12 +596,12 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static void setEnabled(MinecraftClient mc, boolean value) {
         long now = System.currentTimeMillis();
         if (value && !enabled) {
-            runStart = now;
             if (startClock == 0) startClock = now;
             nextHome = now + homeIntervalMin * 60_000L;
+            lastTickAt = 0;
         } else if (!value && enabled) {
-            runMs += now - runStart;
             reconnectPending = false;
+            lastTickAt = 0;
         }
         enabled = value;
         state = State.IDLE;
@@ -605,7 +652,11 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     // =====================================================================
     public static class HubScreen extends Screen {
         static int tab = 0;
-        static final String[] TABS = {"Dashboard", "Selling", "Timing", "Automation", "Keybinds", "Money"};
+        static final String[] TABS = {"Dashboard", "Selling", "Timing", "Automation", "Performance", "Keybinds", "Money"};
+
+        // palette
+        static final int BORDER = 0xFF263029, SIDE_TOP = 0xF0131B16, SIDE_BOT = 0xF0090B0D,
+                PANEL = 0xF00E1216, CARD_BG = 0xFF12171B, MUTED = 0xFF5E6B63;
 
         private record Label(String text, int x, int y) {}
 
@@ -623,9 +674,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             ph = Math.min(276, height - 20);
             px = (width - pw) / 2;
             py = (height - ph) / 2;
-            cx = px + 116;
-            cy = py + 40;
-            cw = pw - 116 - 10;
+            cx = px + 118;
+            cy = py + 48;
+            cw = pw - 118 - 12;
 
             // sidebar tabs
             for (int i = 0; i < TABS.length; i++) {
@@ -637,17 +688,18 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     tab = idx;
                     listening = null;
                     clearAndInit();
-                }).dimensions(px + 8, py + 40 + i * 24, 96, 20).build());
+                }).dimensions(px + 8, py + 44 + i * 24, 94, 20).build());
             }
             addDrawableChild(ButtonWidget.builder(Text.literal("Close"), b -> close())
-                    .dimensions(px + 8, py + ph - 28, 96, 20).build());
+                    .dimensions(px + 8, py + ph - 28, 94, 20).build());
 
             switch (tab) {
                 case 0 -> buildDashboard();
                 case 1 -> buildSelling();
                 case 2 -> buildTiming();
                 case 3 -> buildAutomation();
-                case 4 -> buildKeybinds();
+                case 4 -> buildPerformance();
+                case 5 -> buildKeybinds();
                 default -> buildMoney();
             }
         }
@@ -737,6 +789,16 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     v -> homeWaitSec = v, v -> v + "s"));
         }
 
+        private void buildPerformance() {
+            int half = (cw - 8) / 2, colR = cx + half + 8;
+            labels.add(new Label("Client side only - the server is not changed.", cx, cy));
+            toggle(cx, cy + 16, half, "Hide dropped items", () -> hideDrops, v -> hideDrops = v);
+            toggle(colR, cy + 16, half, "Hide explosions", () -> hideExplosions, v -> hideExplosions = v);
+            labels.add(new Label("Dropped items: removed from your client (no lag).", cx, cy + 50));
+            labels.add(new Label("You can still pick them up normally.", cx, cy + 62));
+            labels.add(new Label("Explosions: big explosion particles are not drawn.", cx, cy + 80));
+        }
+
         private void buildKeybinds() {
             labels.add(new Label("Click a button, then press the key you want.  ESC = cancel", cx, cy));
             openKeyBtn = addDrawableChild(ButtonWidget.builder(keyBtnText(openKey, "Open menu"), b -> {
@@ -813,20 +875,46 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         @Override
         public void renderBackground(DrawContext ctx, int mx, int my, float delta) {
             super.renderBackground(ctx, mx, my, delta);
-            ctx.fill(px - 1, py - 1, px + pw + 1, py + ph + 1, 0xFF1F2A22);
-            ctx.fill(px, py, px + pw, py + ph, 0xF0101418);
-            ctx.fill(px, py, px + 108, py + ph, 0xF00A0D10);
+
+            // frame + soft glow
+            ctx.fill(px - 2, py - 2, px + pw + 2, py + ph + 2, 0x4430D070);
+            ctx.fill(px - 1, py - 1, px + pw + 1, py + ph + 1, BORDER);
+            ctx.fill(px, py, px + pw, py + ph, PANEL);
+
+            // sidebar
+            ctx.fillGradient(px, py, px + 110, py + ph, SIDE_TOP, SIDE_BOT);
+            ctx.fill(px + 110, py, px + 111, py + ph, BORDER);
+
+            // header
+            ctx.fillGradient(px + 111, py, px + pw, py + 38, 0xF01C2B22, PANEL);
+            ctx.fill(px + 111, py + 37, px + pw, py + 38, BORDER);
             ctx.fill(px, py, px + pw, py + 3, GREEN);
 
+            // logo
             ctx.drawTextWithShadow(textRenderer, "thirdyAUTOSELL", px + 10, py + 11, GREEN);
-            ctx.drawTextWithShadow(textRenderer, "hub", px + 10, py + 23, 0xFF666666);
-            ctx.fill(px, py + 40 + tab * 24, px + 3, py + 60 + tab * 24, GREEN);
+            ctx.drawTextWithShadow(textRenderer, "auto-sell hub", px + 10, py + 23, MUTED);
 
-            ctx.drawTextWithShadow(textRenderer, TABS[tab], cx, py + 14, WHITE);
+            // active tab marker
+            ctx.fill(px, py + 44 + tab * 24, px + 3, py + 64 + tab * 24, GREEN);
+
+            // header title + status pill
+            ctx.drawTextWithShadow(textRenderer, TABS[tab], cx, py + 15, WHITE);
             String st = enabled ? "RUNNING" : "STOPPED";
-            ctx.drawTextWithShadow(textRenderer, st, px + pw - 10 - textRenderer.getWidth(st), py + 14,
-                    enabled ? GREEN : RED);
-            ctx.fill(cx, py + 30, px + pw - 10, py + 31, 0xFF2A332D);
+            int stw = textRenderer.getWidth(st);
+            int pillX = px + pw - 12 - stw - 14;
+            ctx.fill(pillX, py + 10, pillX + stw + 14, py + 24, enabled ? 0x4430D070 : 0x44FF5555);
+            ctx.fill(pillX + 4, py + 15, pillX + 8, py + 19, enabled ? GREEN : RED);
+            ctx.drawTextWithShadow(textRenderer, st, pillX + 11, py + 14, enabled ? GREEN : RED);
+
+            // content card
+            int cardX = px + 115, cardY = py + 43, cardR = px + pw - 5, cardB = py + ph - 24;
+            ctx.fill(cardX - 1, cardY - 1, cardR + 1, cardB + 1, BORDER);
+            ctx.fill(cardX, cardY, cardR, cardB, CARD_BG);
+
+            // footer hint
+            ctx.drawTextWithShadow(textRenderer,
+                    textRenderer.trimToWidth(keyName(openKey) + " = menu   |   " + keyName(toggleKey) + " = on/off",
+                            pw - 130), cx, py + ph - 15, MUTED);
 
             for (Label l : labels) {
                 ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(l.text(), cw), l.x(), l.y(), GRAY);
@@ -855,7 +943,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                         textRenderer.trimToWidth("Status: " + statusText(mc), cw), cx, cy + 94, GRAY);
             }
 
-            if (tab == 5) {
+            if (tab == 6) {
                 int y = cy + 68;
                 ctx.drawTextWithShadow(textRenderer, "Counted: " + fmtMoney(totalMoney)
                         + " from " + moneyHits + " message(s)", cx, y, GOLD);
@@ -869,8 +957,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
 
         private void card(DrawContext ctx, int x, int y, int w, String title, String value, int color) {
-            ctx.fill(x, y, x + w, y + 32, 0xFF171C21);
-            ctx.fill(x, y, x + 2, y + 32, GREEN);
+            ctx.fill(x, y, x + w, y + 32, BORDER);
+            ctx.fillGradient(x + 1, y + 1, x + w - 1, y + 31, 0xFF1B2228, 0xFF12171B);
+            ctx.fill(x, y, x + 2, y + 32, color == WHITE ? GREEN : color);
             ctx.drawTextWithShadow(textRenderer, title, x + 7, y + 5, 0xFF7A8A80);
             ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(value, w - 10), x + 7, y + 18, color);
         }
@@ -955,6 +1044,8 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         p.setProperty("countActionBar", String.valueOf(countActionBar));
         p.setProperty("moneyNeedSymbol", String.valueOf(moneyNeedSymbol));
         p.setProperty("showHud", String.valueOf(showHud));
+        p.setProperty("hideDrops", String.valueOf(hideDrops));
+        p.setProperty("hideExplosions", String.valueOf(hideExplosions));
         p.setProperty("autoReconnect", String.valueOf(autoReconnect));
         p.setProperty("reconnectDelaySec", String.valueOf(reconnectDelaySec));
         p.setProperty("autoHome", String.valueOf(autoHome));
@@ -1005,6 +1096,8 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         countActionBar = getBool(p, "countActionBar", countActionBar);
         moneyNeedSymbol = getBool(p, "moneyNeedSymbol", moneyNeedSymbol);
         showHud = getBool(p, "showHud", showHud);
+        hideDrops = getBool(p, "hideDrops", hideDrops);
+        hideExplosions = getBool(p, "hideExplosions", hideExplosions);
         autoReconnect = getBool(p, "autoReconnect", autoReconnect);
         reconnectDelaySec = clamp(getInt(p, "reconnectDelaySec", reconnectDelaySec), 1, 120);
         autoHome = getBool(p, "autoHome", autoHome);
