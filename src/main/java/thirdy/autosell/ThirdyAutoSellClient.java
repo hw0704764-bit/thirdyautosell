@@ -26,6 +26,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.Random;
 import java.util.regex.Matcher;
@@ -37,14 +39,16 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static int minDelaySec = 2;           // pause between sell cycles
     static int maxDelaySec = 4;
     static int minPauseSec = 1;           // absolute minimum pause between cycles
-    static int clicksPerTick = 6;         // items moved per batch
-    static int tickDelay = 1;             // ticks between batches (1 tick = 50ms)
+    static int clicksPerTick = 1;         // items moved per batch (1 = isa-isa)
+    static int placeDelayMs = 750;        // delay between each item placed in the sell GUI
     static int confirmDelayMs = 120;      // wait before clicking confirm
     static int closeDelayMs = 120;        // wait before closing the GUI
     static String confirmKeyword = "confirm,sell,accept"; // names of the confirm button
     static int confirmSlot = -1;          // set a slot number to click it directly (-1 = search by name)
     static String moneyKeyword = "sold,sell,received,earned"; // chat message must contain one of these to count money
-    static boolean includeHotbar = false;
+    static boolean randomPick = true;     // pick random items to sell instead of in order
+    static boolean includeHotbar = true;  // sell all 36 slots
+    static boolean requireFullInv = true; // wait until all 36 slots are full before selling
     static boolean onlyWhenInvHasItems = true;
     static boolean pauseWhenScreenOpen = true;
 
@@ -170,6 +174,11 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             case IDLE -> {
                 if (pauseWhenScreenOpen && mc.currentScreen != null) return;
                 if (now < nextRun) return;
+                // wait until all 36 slots are full
+                if (requireFullInv && filledSlots(mc) < 36) {
+                    nextRun = now + 500;        // re-check every 0.5s
+                    return;
+                }
                 if (onlyWhenInvHasItems && !hasItems(mc)) { schedule(); return; }
                 mc.getNetworkHandler().sendChatCommand(command);
                 sellCount++;
@@ -182,7 +191,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     state = State.FILLING;
                     lastCount = -1;
                     stuck = 0;
-                    actionAt = now + 50;
+                    actionAt = now + 150;       // short wait so the GUI can sync
                 } else if (now > guiDeadline) {
                     state = State.IDLE;
                     schedule();
@@ -197,11 +206,14 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                 int containerSize = handler.getRows() * 9;
                 int end = Math.min(handler.slots.size(), containerSize + (includeHotbar ? 36 : 27));
 
-                // count items left in the player's inventory (progress detection)
-                int count = 0;
+                // collect every inventory slot that still has an item
+                List<Integer> candidates = new ArrayList<>();
                 for (int i = containerSize; i < end; i++) {
-                    if (handler.slots.get(i).hasStack()) count++;
+                    if (handler.slots.get(i).hasStack()) candidates.add(i);
                 }
+                int count = candidates.size();
+
+                // progress detection
                 if (lastCount != -1 && count >= lastCount) stuck++; else stuck = 0;
                 lastCount = count;
 
@@ -211,15 +223,17 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     return;
                 }
 
-                int done = 0;
                 int perTick = Math.max(1, clicksPerTick);
-                for (int i = containerSize; i < end && done < perTick; i++) {
-                    if (!handler.slots.get(i).hasStack()) continue;
-                    mc.interactionManager.clickSlot(handler.syncId, i, 0, SlotActionType.QUICK_MOVE, mc.player);
+                int done = 0;
+                while (done < perTick && !candidates.isEmpty()) {
+                    // random slot (or first one if randomPick is off)
+                    int idx = randomPick ? RNG.nextInt(candidates.size()) : 0;
+                    int slot = candidates.remove(idx);
+                    mc.interactionManager.clickSlot(handler.syncId, slot, 0, SlotActionType.QUICK_MOVE, mc.player);
                     done++;
                     clicksThisCycle++;
                 }
-                actionAt = now + 50L * Math.max(1, tickDelay);
+                actionAt = now + placeDelayMs;  // 750ms between each item
             }
             case CONFIRM -> {
                 if (!(mc.currentScreen instanceof GenericContainerScreen gcs)) {
@@ -262,16 +276,25 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     // ---------------- HUD ----------------
     private void renderHud(DrawContext ctx, net.minecraft.client.render.RenderTickCounter tc) {
         MinecraftClient mc = MinecraftClient.getInstance();
-        if (!enabled || mc.options.hudHidden) return;
+        if (!enabled || mc.options.hudHidden || mc.player == null) return;
         var tr = mc.textRenderer;
 
-        String status = switch (state) {
-            case IDLE -> "Next sell in " + Math.max(0, (nextRun - System.currentTimeMillis()) / 1000) + "s";
-            case WAIT_GUI -> "Opening sell menu...";
-            case FILLING -> "Placing items...";
-            case CONFIRM -> "Confirming...";
-            case CLOSING -> "Finishing...";
-        };
+        String status;
+        if (state == State.IDLE) {
+            int filled = filledSlots(mc);
+            if (requireFullInv && filled < 36) {
+                status = "Waiting inventory: " + filled + "/36";
+            } else {
+                status = "Next sell in " + Math.max(0, (nextRun - System.currentTimeMillis()) / 1000) + "s";
+            }
+        } else {
+            status = switch (state) {
+                case WAIT_GUI -> "Opening sell menu...";
+                case FILLING -> "Placing items...";
+                case CONFIRM -> "Confirming...";
+                default -> "Finishing...";
+            };
+        }
         String since = startClock == 0 ? "--" :
                 new java.text.SimpleDateFormat("hh:mm a").format(new java.util.Date(startClock));
 
@@ -315,6 +338,17 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
     }
 
+    // number of filled slots in the 36-slot inventory (main + hotbar)
+    private static int filledSlots(MinecraftClient mc) {
+        if (mc.player == null) return 0;
+        var inv = mc.player.getInventory();
+        int n = 0;
+        for (int i = 0; i < 36; i++) {
+            if (!inv.getStack(i).isEmpty()) n++;
+        }
+        return n;
+    }
+
     private static boolean hasItems(MinecraftClient mc) {
         var inv = mc.player.getInventory();
         for (int i = includeHotbar ? 0 : 9; i < 36; i++) {
@@ -331,14 +365,14 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
     // ---------------- Settings screen ----------------
     public static class SettingsScreen extends Screen {
-        private ButtonWidget toggleBtn, invBtn;
+        private ButtonWidget toggleBtn, invBtn, fullBtn, randBtn;
         private TextFieldWidget cmdField;
 
         public SettingsScreen() { super(Text.literal("thirdyAUTOSELL")); }
 
         @Override
         protected void init() {
-            int w = 200, x = width / 2 - w / 2, y = height / 2 - 90;
+            int w = 200, x = width / 2 - w / 2, y = height / 2 - 110;
             toggleBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 setEnabled(MinecraftClient.getInstance(), !enabled);
                 refresh();
@@ -358,24 +392,36 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                 refresh();
             }).dimensions(x, y + 120, w, 20).build());
 
+            fullBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                requireFullInv = !requireFullInv;
+                refresh();
+            }).dimensions(x, y + 145, w, 20).build());
+
+            randBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                randomPick = !randomPick;
+                refresh();
+            }).dimensions(x, y + 170, w, 20).build());
+
             addDrawableChild(ButtonWidget.builder(Text.literal("Reset stats"), b -> resetStats())
-                    .dimensions(x, y + 145, w, 20).build());
+                    .dimensions(x, y + 195, w, 20).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> close())
-                    .dimensions(x, y + 170, w, 20).build());
+                    .dimensions(x, y + 220, w, 20).build());
             refresh();
         }
 
         private void refresh() {
             toggleBtn.setMessage(Text.literal("Auto-sell: " + (enabled ? "ON" : "OFF")));
             invBtn.setMessage(Text.literal("Only sell if inventory has items: " + (onlyWhenInvHasItems ? "YES" : "NO")));
+            fullBtn.setMessage(Text.literal("Wait for full inventory (36): " + (requireFullInv ? "YES" : "NO")));
+            randBtn.setMessage(Text.literal("Random item pick: " + (randomPick ? "ON" : "OFF")));
         }
 
         @Override
         public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
             super.render(ctx, mouseX, mouseY, delta);
-            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 115, 0xFFFFD866);
-            ctx.drawTextWithShadow(textRenderer, "Command (no slash):", width / 2 - 100, height / 2 - 72, 0xFFAAAAAA);
+            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 135, 0xFFFFD866);
+            ctx.drawTextWithShadow(textRenderer, "Command (no slash):", width / 2 - 100, height / 2 - 92, 0xFFAAAAAA);
         }
 
         @Override
@@ -421,13 +467,15 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         p.setProperty("maxDelaySec", String.valueOf(maxDelaySec));
         p.setProperty("minPauseSec", String.valueOf(minPauseSec));
         p.setProperty("clicksPerTick", String.valueOf(clicksPerTick));
-        p.setProperty("tickDelay", String.valueOf(tickDelay));
+        p.setProperty("placeDelayMs", String.valueOf(placeDelayMs));
         p.setProperty("confirmDelayMs", String.valueOf(confirmDelayMs));
         p.setProperty("closeDelayMs", String.valueOf(closeDelayMs));
         p.setProperty("confirmKeyword", confirmKeyword);
         p.setProperty("confirmSlot", String.valueOf(confirmSlot));
         p.setProperty("moneyKeyword", moneyKeyword);
+        p.setProperty("randomPick", String.valueOf(randomPick));
         p.setProperty("includeHotbar", String.valueOf(includeHotbar));
+        p.setProperty("requireFullInv", String.valueOf(requireFullInv));
         p.setProperty("onlyWhenInvHasItems", String.valueOf(onlyWhenInvHasItems));
         p.setProperty("pauseWhenScreenOpen", String.valueOf(pauseWhenScreenOpen));
         try (OutputStream out = Files.newOutputStream(configFile())) {
@@ -445,13 +493,15 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             maxDelaySec = Integer.parseInt(p.getProperty("maxDelaySec", "" + maxDelaySec));
             minPauseSec = Integer.parseInt(p.getProperty("minPauseSec", "" + minPauseSec));
             clicksPerTick = Integer.parseInt(p.getProperty("clicksPerTick", "" + clicksPerTick));
-            tickDelay = Integer.parseInt(p.getProperty("tickDelay", "" + tickDelay));
+            placeDelayMs = Integer.parseInt(p.getProperty("placeDelayMs", "" + placeDelayMs));
             confirmDelayMs = Integer.parseInt(p.getProperty("confirmDelayMs", "" + confirmDelayMs));
             closeDelayMs = Integer.parseInt(p.getProperty("closeDelayMs", "" + closeDelayMs));
             confirmKeyword = p.getProperty("confirmKeyword", confirmKeyword);
             confirmSlot = Integer.parseInt(p.getProperty("confirmSlot", "" + confirmSlot));
             moneyKeyword = p.getProperty("moneyKeyword", moneyKeyword);
+            randomPick = Boolean.parseBoolean(p.getProperty("randomPick", "" + randomPick));
             includeHotbar = Boolean.parseBoolean(p.getProperty("includeHotbar", "" + includeHotbar));
+            requireFullInv = Boolean.parseBoolean(p.getProperty("requireFullInv", "" + requireFullInv));
             onlyWhenInvHasItems = Boolean.parseBoolean(p.getProperty("onlyWhenInvHasItems", "" + onlyWhenInvHasItems));
             pauseWhenScreenOpen = Boolean.parseBoolean(p.getProperty("pauseWhenScreenOpen", "" + pauseWhenScreenOpen));
         } catch (IOException | NumberFormatException e) { e.printStackTrace(); }
