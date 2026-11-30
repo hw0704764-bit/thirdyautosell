@@ -10,10 +10,15 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
+import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.SliderWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.client.network.ServerAddress;
+import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.screen.slot.SlotActionType;
@@ -36,21 +41,31 @@ import java.util.regex.Pattern;
 public class ThirdyAutoSellClient implements ClientModInitializer {
     // ---- config ----
     static String command = "sell";
-    static int minDelaySec = 2;           // pause between sell cycles
-    static int maxDelaySec = 4;
-    static int minPauseSec = 1;           // absolute minimum pause between cycles
-    static int clicksPerTick = 1;         // items moved per batch (1 = isa-isa)
-    static int placeDelayMs = 750;        // delay between each item placed in the sell GUI
+    static int minPauseMs = 2000;         // pause between sell cycles (1ms - 1,000,000ms = 1000s)
+    static int maxPauseMs = 4000;
+    static int itemsPerBatch = 2;         // items moved per batch (2 = dalawa-dalawa)
+    static int placeDelayMs = 750;        // delay between each batch placed in the sell GUI
     static int confirmDelayMs = 120;      // wait before clicking confirm
     static int closeDelayMs = 120;        // wait before closing the GUI
+    static int requiredSlots = 36;        // how many inventory slots must be full before selling (max 36)
     static String confirmKeyword = "confirm,sell,accept"; // names of the confirm button
     static int confirmSlot = -1;          // set a slot number to click it directly (-1 = search by name)
     static String moneyKeyword = "sold,sell,received,earned"; // chat message must contain one of these to count money
     static boolean randomPick = true;     // pick random items to sell instead of in order
     static boolean includeHotbar = true;  // sell all 36 slots
-    static boolean requireFullInv = true; // wait until all 36 slots are full before selling
+    static boolean requireFullInv = true; // wait until inventory is full before selling
     static boolean onlyWhenInvHasItems = true;
     static boolean pauseWhenScreenOpen = true;
+
+    // auto reconnect
+    static boolean autoReconnect = true;
+    static int reconnectDelaySec = 10;    // wait before each reconnect attempt
+
+    // auto home
+    static boolean autoHome = true;
+    static String homeCommand = "home 1";
+    static int homeIntervalMin = 15;      // run home every X minutes
+    static int homeWaitSec = 5;           // pause selling after /home (teleport warmup)
 
     // ---- state ----
     enum State { IDLE, WAIT_GUI, FILLING, CONFIRM, CLOSING }
@@ -60,6 +75,15 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static int sellCount = 0, clicksThisCycle = 0;
     static int lastCount = -1, stuck = 0;
     static final Random RNG = new Random();
+
+    // reconnect state
+    static ServerInfo lastServer = null;
+    static boolean reconnectPending = false;
+    static long reconnectAt = 0;
+    static int reconnectAttempts = 0;
+
+    // home state
+    static long nextHome = 0;
 
     // ---- stats ----
     static long startClock = 0;           // wall-clock time of first start
@@ -91,11 +115,26 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
                 client.execute(() -> {
+                    // remember the server so we can reconnect later
+                    lastServer = client.getCurrentServerEntry();
+                    reconnectPending = false;
+                    state = State.IDLE;
+                    schedule();
+                    nextHome = System.currentTimeMillis() + homeIntervalMin * 60_000L;
                     if (client.inGameHud != null) {
                         client.inGameHud.getChatHud().addMessage(Text.literal(
                                 "[thirdyAUTOSELL] loaded. Right Shift = settings, Right Ctrl = on/off"));
                     }
                 }));
+
+        // disconnected from server -> start auto reconnect
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            state = State.IDLE;
+            if (autoReconnect && enabled && lastServer != null) {
+                reconnectPending = true;
+                reconnectAt = System.currentTimeMillis() + reconnectDelaySec * 1000L;
+            }
+        });
     }
 
     // ---------------- Money tracking ----------------
@@ -136,8 +175,15 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     }
 
     static String fmtTime(long ms) {
-        long s = ms / 1000;
+        long s = Math.max(0, ms) / 1000;
         return String.format("%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60);
+    }
+
+    // 1ms - 999ms shows as ms, 1000ms and above shows as seconds
+    static String fmtPause(long ms) {
+        if (ms < 1000) return ms + "ms";
+        if (ms % 1000 == 0) return (ms / 1000) + "s";
+        return String.format("%.1fs", ms / 1000.0);
     }
 
     static String avgPerHour() {
@@ -154,6 +200,25 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         totalMoney = 0;
         moneyHits = 0;
         sellCount = 0;
+        reconnectAttempts = 0;
+    }
+
+    // ---------------- Auto reconnect ----------------
+    private void handleReconnect(MinecraftClient mc) {
+        if (!reconnectPending || !autoReconnect || !enabled || lastServer == null) return;
+        if (mc.world != null) return;
+        if (mc.currentScreen instanceof ConnectScreen) return;   // already connecting
+        long now = System.currentTimeMillis();
+        if (now < reconnectAt) return;
+
+        reconnectAt = now + reconnectDelaySec * 1000L;           // next retry if this one fails
+        reconnectAttempts++;
+        try {
+            ConnectScreen.connect(new MultiplayerScreen(new TitleScreen()), mc,
+                    ServerAddress.parse(lastServer.address), lastServer, false, null);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
     }
 
     // ---------------- Main loop ----------------
@@ -165,6 +230,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         if (mc.player == null || mc.getNetworkHandler() == null || mc.interactionManager == null) {
             state = State.IDLE;
+            handleReconnect(mc);
             return;
         }
         if (!enabled) { state = State.IDLE; return; }
@@ -173,9 +239,18 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         switch (state) {
             case IDLE -> {
                 if (pauseWhenScreenOpen && mc.currentScreen != null) return;
+
+                // auto /home every X minutes
+                if (autoHome && now >= nextHome) {
+                    mc.getNetworkHandler().sendChatCommand(homeCommand);
+                    nextHome = now + homeIntervalMin * 60_000L;
+                    nextRun = Math.max(nextRun, now + homeWaitSec * 1000L);
+                    return;
+                }
+
                 if (now < nextRun) return;
-                // wait until all 36 slots are full
-                if (requireFullInv && filledSlots(mc) < 36) {
+                // wait until the inventory is full enough
+                if (requireFullInv && filledSlots(mc) < needSlots()) {
                     nextRun = now + 500;        // re-check every 0.5s
                     return;
                 }
@@ -223,17 +298,16 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     return;
                 }
 
-                int perTick = Math.max(1, clicksPerTick);
+                int perBatch = Math.max(1, itemsPerBatch);
                 int done = 0;
-                while (done < perTick && !candidates.isEmpty()) {
-                    // random slot (or first one if randomPick is off)
+                while (done < perBatch && !candidates.isEmpty()) {
                     int idx = randomPick ? RNG.nextInt(candidates.size()) : 0;
                     int slot = candidates.remove(idx);
                     mc.interactionManager.clickSlot(handler.syncId, slot, 0, SlotActionType.QUICK_MOVE, mc.player);
                     done++;
                     clicksThisCycle++;
                 }
-                actionAt = now + placeDelayMs;  // 750ms between each item
+                actionAt = now + placeDelayMs;
             }
             case CONFIRM -> {
                 if (!(mc.currentScreen instanceof GenericContainerScreen gcs)) {
@@ -278,14 +352,15 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (!enabled || mc.options.hudHidden || mc.player == null) return;
         var tr = mc.textRenderer;
+        long now = System.currentTimeMillis();
 
         String status;
         if (state == State.IDLE) {
             int filled = filledSlots(mc);
-            if (requireFullInv && filled < 36) {
-                status = "Waiting inventory: " + filled + "/36";
+            if (requireFullInv && filled < needSlots()) {
+                status = "Waiting inventory: " + filled + "/" + needSlots();
             } else {
-                status = "Next sell in " + Math.max(0, (nextRun - System.currentTimeMillis()) / 1000) + "s";
+                status = "Next sell in " + fmtPause(Math.max(0, nextRun - now));
             }
         } else {
             status = switch (state) {
@@ -297,6 +372,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
         String since = startClock == 0 ? "--" :
                 new java.text.SimpleDateFormat("hh:mm a").format(new java.util.Date(startClock));
+        String home = autoHome ? "Home in: " + fmtTime(nextHome - now) : "Home: OFF";
 
         String[] lines = {
                 status,
@@ -304,7 +380,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                 "Started: " + since,
                 "Runtime: " + fmtTime(currentRunMs()),
                 "Sold: " + fmtMoney(totalMoney),
-                "Avg: " + avgPerHour()
+                "Avg: " + avgPerHour(),
+                home,
+                "Reconnects: " + reconnectAttempts
         };
         int w = tr.getWidth("thirdyAUTOSELL");
         for (String s : lines) w = Math.max(w, tr.getWidth(s));
@@ -316,7 +394,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         ctx.drawTextWithShadow(tr, "thirdyAUTOSELL", 11, 8, 0xFF55FF55);
         int y = 20;
         for (int i = 0; i < lines.length; i++) {
-            int color = i == 0 ? 0xFFFFFFFF : (i >= 4 ? 0xFFFFD866 : 0xFFAAAAAA);
+            int color = i == 0 ? 0xFFFFFFFF : ((i == 4 || i == 5) ? 0xFFFFD866 : 0xFFAAAAAA);
             ctx.drawTextWithShadow(tr, lines[i], 11, y, color);
             y += 12;
         }
@@ -327,8 +405,10 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         if (value && !enabled) {
             runStart = now;
             if (startClock == 0) startClock = now;
+            nextHome = now + homeIntervalMin * 60_000L;
         } else if (!value && enabled) {
             runMs += now - runStart;
+            reconnectPending = false;
         }
         enabled = value;
         state = State.IDLE;
@@ -338,12 +418,17 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
     }
 
-    // number of filled slots in the 36-slot inventory (main + hotbar)
+    // how many slots must be full before selling
+    private static int needSlots() {
+        return Math.max(1, Math.min(requiredSlots, includeHotbar ? 36 : 27));
+    }
+
+    // number of filled slots in the inventory (main + hotbar if included)
     private static int filledSlots(MinecraftClient mc) {
         if (mc.player == null) return 0;
         var inv = mc.player.getInventory();
         int n = 0;
-        for (int i = 0; i < 36; i++) {
+        for (int i = includeHotbar ? 0 : 9; i < 36; i++) {
             if (!inv.getStack(i).isEmpty()) n++;
         }
         return n;
@@ -358,99 +443,127 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     }
 
     static void schedule() {
-        int lo = Math.max(minPauseSec, Math.min(minDelaySec, maxDelaySec));
-        int hi = Math.max(lo, maxDelaySec);
-        nextRun = System.currentTimeMillis() + (lo + RNG.nextInt(hi - lo + 1)) * 1000L;
+        long lo = Math.max(1, Math.min(minPauseMs, maxPauseMs));
+        long hi = Math.max(lo, maxPauseMs);
+        nextRun = System.currentTimeMillis() + lo + (long) (RNG.nextDouble() * (hi - lo + 1));
     }
 
     // ---------------- Settings screen ----------------
     public static class SettingsScreen extends Screen {
-        private ButtonWidget toggleBtn, invBtn, fullBtn, randBtn;
+        private ButtonWidget toggleBtn, invBtn, fullBtn, randBtn, reconBtn, homeBtn;
         private TextFieldWidget cmdField;
 
         public SettingsScreen() { super(Text.literal("thirdyAUTOSELL")); }
 
         @Override
         protected void init() {
-            int w = 200, x = width / 2 - w / 2, y = height / 2 - 110;
+            int cw = 150, gap = 10;
+            int fullW = cw * 2 + gap;
+            int lx = width / 2 - fullW / 2;
+            int rx = lx + cw + gap;
+            int y = height / 2 - 85;
+
             toggleBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 setEnabled(MinecraftClient.getInstance(), !enabled);
                 refresh();
-            }).dimensions(x, y, w, 20).build());
+            }).dimensions(lx, y, fullW, 20).build());
 
-            cmdField = new TextFieldWidget(textRenderer, x, y + 40, w, 20, Text.literal("Command"));
+            cmdField = new TextFieldWidget(textRenderer, lx, y + 36, fullW, 20, Text.literal("Command"));
             cmdField.setMaxLength(64);
             cmdField.setText(command);
             cmdField.setChangedListener(s -> command = s.replaceFirst("^/", "").trim());
             addDrawableChild(cmdField);
 
-            addDrawableChild(new DelaySlider(x, y + 70, w, 20, true));
-            addDrawableChild(new DelaySlider(x, y + 95, w, 20, false));
+            addDrawableChild(new PauseSlider(lx, y + 62, cw, 20, true));
+            addDrawableChild(new PauseSlider(rx, y + 62, cw, 20, false));
 
             invBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 onlyWhenInvHasItems = !onlyWhenInvHasItems;
                 refresh();
-            }).dimensions(x, y + 120, w, 20).build());
+            }).dimensions(lx, y + 88, cw, 20).build());
 
             fullBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 requireFullInv = !requireFullInv;
                 refresh();
-            }).dimensions(x, y + 145, w, 20).build());
+            }).dimensions(rx, y + 88, cw, 20).build());
 
             randBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
                 randomPick = !randomPick;
                 refresh();
-            }).dimensions(x, y + 170, w, 20).build());
+            }).dimensions(lx, y + 112, cw, 20).build());
+
+            reconBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                autoReconnect = !autoReconnect;
+                refresh();
+            }).dimensions(rx, y + 112, cw, 20).build());
+
+            homeBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                autoHome = !autoHome;
+                nextHome = System.currentTimeMillis() + homeIntervalMin * 60_000L;
+                refresh();
+            }).dimensions(lx, y + 136, cw, 20).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Reset stats"), b -> resetStats())
-                    .dimensions(x, y + 195, w, 20).build());
+                    .dimensions(rx, y + 136, cw, 20).build());
 
             addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> close())
-                    .dimensions(x, y + 220, w, 20).build());
+                    .dimensions(lx, y + 164, fullW, 20).build());
             refresh();
         }
 
         private void refresh() {
             toggleBtn.setMessage(Text.literal("Auto-sell: " + (enabled ? "ON" : "OFF")));
-            invBtn.setMessage(Text.literal("Only sell if inventory has items: " + (onlyWhenInvHasItems ? "YES" : "NO")));
-            fullBtn.setMessage(Text.literal("Wait for full inventory (36): " + (requireFullInv ? "YES" : "NO")));
-            randBtn.setMessage(Text.literal("Random item pick: " + (randomPick ? "ON" : "OFF")));
+            invBtn.setMessage(Text.literal("Only if has items: " + (onlyWhenInvHasItems ? "YES" : "NO")));
+            fullBtn.setMessage(Text.literal("Wait full inv (" + needSlots() + "): " + (requireFullInv ? "YES" : "NO")));
+            randBtn.setMessage(Text.literal("Random pick: " + (randomPick ? "ON" : "OFF")));
+            reconBtn.setMessage(Text.literal("Auto reconnect: " + (autoReconnect ? "ON" : "OFF")));
+            homeBtn.setMessage(Text.literal("Auto /" + homeCommand + ": " + (autoHome ? "ON" : "OFF")));
         }
 
         @Override
         public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
             super.render(ctx, mouseX, mouseY, delta);
-            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 135, 0xFFFFD866);
-            ctx.drawTextWithShadow(textRenderer, "Command (no slash):", width / 2 - 100, height / 2 - 92, 0xFFAAAAAA);
+            ctx.drawCenteredTextWithShadow(textRenderer, "thirdyAUTOSELL", width / 2, height / 2 - 103, 0xFFFFD866);
+            ctx.drawTextWithShadow(textRenderer, "Sell command (no slash):", width / 2 - 155, height / 2 - 60, 0xFFAAAAAA);
         }
 
         @Override
         public void removed() { saveConfig(); }
     }
 
-    static class DelaySlider extends SliderWidget {
+    // Log-scale slider: 1ms to 1,000,000ms (1000 seconds)
+    static class PauseSlider extends SliderWidget {
+        static final int MAX_MS = 1_000_000;
         final boolean isMin;
 
-        DelaySlider(int x, int y, int w, int h, boolean isMin) {
-            super(x, y, w, h, Text.empty(), Math.min(1.0, (isMin ? minDelaySec : maxDelaySec) / 120.0));
+        PauseSlider(int x, int y, int w, int h, boolean isMin) {
+            super(x, y, w, h, Text.empty(), toSlider(isMin ? minPauseMs : maxPauseMs));
             this.isMin = isMin;
             updateMessage();
         }
 
-        int val() { return Math.max(1, (int) Math.round(value * 120)); }
+        static double toSlider(int ms) {
+            ms = Math.max(1, Math.min(MAX_MS, ms));
+            return Math.log10(ms) / 6.0;
+        }
+
+        int val() {
+            long ms = Math.round(Math.pow(10, value * 6.0));
+            return (int) Math.max(1, Math.min(MAX_MS, ms));
+        }
 
         @Override
         protected void updateMessage() {
-            setMessage(Text.literal((isMin ? "Min pause between sells: " : "Max pause between sells: ") + val() + "s"));
+            setMessage(Text.literal((isMin ? "Min pause: " : "Max pause: ") + fmtPause(val())));
         }
 
         @Override
         protected void applyValue() {
             if (isMin) {
-                minDelaySec = val();
-                if (maxDelaySec < minDelaySec) maxDelaySec = minDelaySec;
+                minPauseMs = val();
+                if (maxPauseMs < minPauseMs) maxPauseMs = minPauseMs;
             } else {
-                maxDelaySec = Math.max(val(), minDelaySec);
+                maxPauseMs = Math.max(val(), minPauseMs);
             }
         }
     }
@@ -463,13 +576,13 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static void saveConfig() {
         Properties p = new Properties();
         p.setProperty("command", command);
-        p.setProperty("minDelaySec", String.valueOf(minDelaySec));
-        p.setProperty("maxDelaySec", String.valueOf(maxDelaySec));
-        p.setProperty("minPauseSec", String.valueOf(minPauseSec));
-        p.setProperty("clicksPerTick", String.valueOf(clicksPerTick));
+        p.setProperty("minPauseMs", String.valueOf(minPauseMs));
+        p.setProperty("maxPauseMs", String.valueOf(maxPauseMs));
+        p.setProperty("itemsPerBatch", String.valueOf(itemsPerBatch));
         p.setProperty("placeDelayMs", String.valueOf(placeDelayMs));
         p.setProperty("confirmDelayMs", String.valueOf(confirmDelayMs));
         p.setProperty("closeDelayMs", String.valueOf(closeDelayMs));
+        p.setProperty("requiredSlots", String.valueOf(requiredSlots));
         p.setProperty("confirmKeyword", confirmKeyword);
         p.setProperty("confirmSlot", String.valueOf(confirmSlot));
         p.setProperty("moneyKeyword", moneyKeyword);
@@ -478,6 +591,12 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         p.setProperty("requireFullInv", String.valueOf(requireFullInv));
         p.setProperty("onlyWhenInvHasItems", String.valueOf(onlyWhenInvHasItems));
         p.setProperty("pauseWhenScreenOpen", String.valueOf(pauseWhenScreenOpen));
+        p.setProperty("autoReconnect", String.valueOf(autoReconnect));
+        p.setProperty("reconnectDelaySec", String.valueOf(reconnectDelaySec));
+        p.setProperty("autoHome", String.valueOf(autoHome));
+        p.setProperty("homeCommand", homeCommand);
+        p.setProperty("homeIntervalMin", String.valueOf(homeIntervalMin));
+        p.setProperty("homeWaitSec", String.valueOf(homeWaitSec));
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, "thirdyAUTOSELL config");
         } catch (IOException e) { e.printStackTrace(); }
@@ -489,13 +608,13 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             if (!Files.exists(configFile())) { saveConfig(); return; }
             try (InputStream in = Files.newInputStream(configFile())) { p.load(in); }
             command = p.getProperty("command", command).replaceFirst("^/", "");
-            minDelaySec = Integer.parseInt(p.getProperty("minDelaySec", "" + minDelaySec));
-            maxDelaySec = Integer.parseInt(p.getProperty("maxDelaySec", "" + maxDelaySec));
-            minPauseSec = Integer.parseInt(p.getProperty("minPauseSec", "" + minPauseSec));
-            clicksPerTick = Integer.parseInt(p.getProperty("clicksPerTick", "" + clicksPerTick));
+            minPauseMs = Integer.parseInt(p.getProperty("minPauseMs", "" + minPauseMs));
+            maxPauseMs = Integer.parseInt(p.getProperty("maxPauseMs", "" + maxPauseMs));
+            itemsPerBatch = Integer.parseInt(p.getProperty("itemsPerBatch", "" + itemsPerBatch));
             placeDelayMs = Integer.parseInt(p.getProperty("placeDelayMs", "" + placeDelayMs));
             confirmDelayMs = Integer.parseInt(p.getProperty("confirmDelayMs", "" + confirmDelayMs));
             closeDelayMs = Integer.parseInt(p.getProperty("closeDelayMs", "" + closeDelayMs));
+            requiredSlots = Integer.parseInt(p.getProperty("requiredSlots", "" + requiredSlots));
             confirmKeyword = p.getProperty("confirmKeyword", confirmKeyword);
             confirmSlot = Integer.parseInt(p.getProperty("confirmSlot", "" + confirmSlot));
             moneyKeyword = p.getProperty("moneyKeyword", moneyKeyword);
@@ -504,6 +623,12 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             requireFullInv = Boolean.parseBoolean(p.getProperty("requireFullInv", "" + requireFullInv));
             onlyWhenInvHasItems = Boolean.parseBoolean(p.getProperty("onlyWhenInvHasItems", "" + onlyWhenInvHasItems));
             pauseWhenScreenOpen = Boolean.parseBoolean(p.getProperty("pauseWhenScreenOpen", "" + pauseWhenScreenOpen));
+            autoReconnect = Boolean.parseBoolean(p.getProperty("autoReconnect", "" + autoReconnect));
+            reconnectDelaySec = Integer.parseInt(p.getProperty("reconnectDelaySec", "" + reconnectDelaySec));
+            autoHome = Boolean.parseBoolean(p.getProperty("autoHome", "" + autoHome));
+            homeCommand = p.getProperty("homeCommand", homeCommand).replaceFirst("^/", "");
+            homeIntervalMin = Integer.parseInt(p.getProperty("homeIntervalMin", "" + homeIntervalMin));
+            homeWaitSec = Integer.parseInt(p.getProperty("homeWaitSec", "" + homeWaitSec));
         } catch (IOException | NumberFormatException e) { e.printStackTrace(); }
     }
 }
