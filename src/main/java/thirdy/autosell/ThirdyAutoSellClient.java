@@ -92,6 +92,12 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     static String payCommand = "pay PlayerName 1000";
     static int payIntervalMin = 60;      // 1 - 1000 min
 
+    // profiles (module farm presets): index 0 = 128 module, index 1 = 64 module
+    static final String[] PROFILE_NAMES = {"128 module", "64 module"};
+    static int activeProfile = 0;
+    static final int[] profBatch = {6, 5};
+    static final int[] profDelay = {300, 700};
+
     // ---- state ----
     enum State { IDLE, WAIT_GUI, FILLING, CONFIRM, CLOSING }
     static State state = State.IDLE;
@@ -154,6 +160,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         loadConfig();
+        applyProfile(activeProfile);
         openKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.thirdyautosell.settings", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, CATEGORY));
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
@@ -589,6 +596,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
         List<HudLine> lines = new ArrayList<>();
         lines.add(new HudLine(statusText(mc), WHITE));
+        lines.add(new HudLine("Profile: " + PROFILE_NAMES[activeProfile], AQUA));
         lines.add(new HudLine("Cycles: " + sellCount, GRAY));
         lines.add(new HudLine("Started: " + since, GRAY));
         lines.add(new HudLine("Runtime: " + fmtTime(currentRunMs()), GRAY));
@@ -657,6 +665,13 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         long lo = Math.max(1, Math.min(minPauseMs, maxPauseMs));
         long hi = Math.max(lo, maxPauseMs);
         nextRun = System.currentTimeMillis() + lo + (long) (RNG.nextDouble() * (hi - lo + 1));
+    }
+
+    /** Switch to a module preset: sets items/batch and place delay from that profile. */
+    static void applyProfile(int i) {
+        activeProfile = clamp(i, 0, PROFILE_NAMES.length - 1);
+        itemsPerBatch = profBatch[activeProfile];
+        placeDelayMs = profDelay[activeProfile];
     }
 
     static void rebind(KeyBinding kb, int keyCode) {
@@ -733,6 +748,25 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             addDrawableChild(ButtonWidget.builder(Text.literal("Reset stats"), b -> resetStats())
                     .dimensions(cx, y + 26, half, 20).build());
             toggle(cx + half + 8, y + 26, half, "Show HUD", () -> showHud, v -> showHud = v);
+
+            // module profile switch (128 / 64)
+            y += 52;
+            for (int i = 0; i < PROFILE_NAMES.length; i++) {
+                final int idx = i;
+                int bx = cx + i * (half + 8);
+                addDrawableChild(ButtonWidget.builder(profileText(i), b -> {
+                    applyProfile(idx);
+                    saveConfig();
+                    clearAndInit();
+                }).dimensions(bx, y, half, 20).build());
+            }
+        }
+
+        private static Text profileText(int i) {
+            String s = PROFILE_NAMES[i] + ": " + profBatch[i] + " / " + profDelay[i] + "ms";
+            return i == activeProfile
+                    ? Text.literal("> " + s).formatted(Formatting.GREEN, Formatting.BOLD)
+                    : Text.literal(s);
         }
 
         private Text startText() {
@@ -750,7 +784,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             addDrawableChild(new IntSlider(cx, y, half, 20, "Sell at slots", 1, 36, false, requiredSlots,
                     v -> requiredSlots = v, v -> v + "/36"));
             addDrawableChild(new IntSlider(colR, y, half, 20, "Items/batch", 1, 10, false, itemsPerBatch,
-                    v -> itemsPerBatch = v, v -> v + "/10"));
+                    v -> { itemsPerBatch = v; profBatch[activeProfile] = v; }, v -> v + "/10"));
             y += 24;
             toggle(cx, y, half, "Wait for full", () -> requireFullInv, v -> requireFullInv = v);
             toggle(colR, y, half, "Sell until empty", () -> sellUntilEmpty, v -> sellUntilEmpty = v);
@@ -775,7 +809,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     v -> maxPauseMs = v, v -> fmtPause(v)));
             y += 24;
             addDrawableChild(new IntSlider(cx, y, cw, 20, "Place speed (delay/batch)", 1, 10_000, true, placeDelayMs,
-                    v -> placeDelayMs = v, v -> fmtPause(v)));
+                    v -> { placeDelayMs = v; profDelay[activeProfile] = v; }, v -> fmtPause(v)));
             y += 24;
             addDrawableChild(new IntSlider(cx, y, half, 20, "Confirm delay", 1, 5_000, true, confirmDelayMs,
                     v -> confirmDelayMs = v, v -> fmtPause(v)));
@@ -1089,6 +1123,11 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         p.setProperty("autoPay", String.valueOf(autoPay));
         p.setProperty("payCommand", payCommand);
         p.setProperty("payIntervalMin", String.valueOf(payIntervalMin));
+        p.setProperty("activeProfile", String.valueOf(activeProfile));
+        for (int i = 0; i < PROFILE_NAMES.length; i++) {
+            p.setProperty("profBatch" + i, String.valueOf(profBatch[i]));
+            p.setProperty("profDelay" + i, String.valueOf(profDelay[i]));
+        }
         try (OutputStream out = Files.newOutputStream(configFile())) {
             p.store(out, "thirdyAUTOSELL config");
         } catch (IOException e) { e.printStackTrace(); }
@@ -1144,5 +1183,10 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         autoPay = getBool(p, "autoPay", autoPay);
         payCommand = p.getProperty("payCommand", payCommand).replaceFirst("^/", "");
         payIntervalMin = clamp(getInt(p, "payIntervalMin", payIntervalMin), 1, 1000);
+        activeProfile = clamp(getInt(p, "activeProfile", activeProfile), 0, PROFILE_NAMES.length - 1);
+        for (int i = 0; i < PROFILE_NAMES.length; i++) {
+            profBatch[i] = clamp(getInt(p, "profBatch" + i, profBatch[i]), 1, 10);
+            profDelay[i] = clamp(getInt(p, "profDelay" + i, profDelay[i]), 1, 10_000);
+        }
     }
 }
