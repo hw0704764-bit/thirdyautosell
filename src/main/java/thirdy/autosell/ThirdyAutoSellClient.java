@@ -869,16 +869,16 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             scanIdx = 0;
             scanning = true;
         }
-        // time budget (about 2 ms per tick) instead of a fixed chunk count -> no lag spikes
+        // Small time budget per tick keeps scanning from causing noticeable client-side stutter.
         long t0 = System.nanoTime();
-        while (scanIdx < scanChunks.size() && System.nanoTime() - t0 < 2_000_000L) {
+        while (scanIdx < scanChunks.size() && System.nanoTime() - t0 < 1_000_000L) {
             int[] c = scanChunks.get(scanIdx++);
             scanChunk(mc, c[0], c[1]);
         }
         if (scanIdx >= scanChunks.size()) {
             blockHits = scanBuf;
             scanning = false;
-            scanCooldown = 30;      // rescan every ~1.5 s (was every 0.5 s)
+            scanCooldown = 40;      // rescan about every 2 seconds to reduce repeated chunk work
         }
     }
 
@@ -910,7 +910,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                         if (col == null) continue;
                         int wx = (cx << 4) + lx, wy = baseY + ly, wz = (cz << 4) + lz;
                         if (Math.abs(wx - px) > r || Math.abs(wy - py) > r || Math.abs(wz - pz) > r) continue;
-                        if (scanBuf.size() >= 2500) return;
+                        if (scanBuf.size() >= 1200) return;
                         scanBuf.add(new BlockHit(wx, wy, wz, col));
                     }
                 }
@@ -1219,7 +1219,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         double maxSq = (double) blockEspRange * blockEspRange * 1.3;
         int drawn = 0;
         for (BlockHit h : blockHits) {
-            if (drawn >= 1500) break;                         // hard cap per frame
+            if (drawn >= 500) break;                          // hard cap per frame to protect FPS
             double dx = h.x() + 0.5 - V.cx, dy = h.y() + 0.5 - V.cy, dz = h.z() + 0.5 - V.cz;
             if (dx * dx + dy * dy + dz * dz > maxSq) continue;
             // cheap test first: project only the centre and skip anything that is off screen
@@ -1763,6 +1763,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         private int clipY1, clipY2;
 
         private boolean pickerOpen = false;
+        private TextFieldWidget menuSearch;
         private TextFieldWidget pickerSearch;
         private final List<BlockInfo> filtered = new ArrayList<>();
         private String lastQ = null;
@@ -1776,6 +1777,13 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         protected void init() {
             if (panels == null) panels = build();
             fields.clear();
+
+            menuSearch = new TextFieldWidget(textRenderer, 0, 0, 220, 16, Text.empty());
+            menuSearch.setMaxLength(48);
+            menuSearch.setPlaceholder(Text.literal("Search modules/settings..."));
+            menuSearch.visible = true;
+            addSelectableChild(menuSearch);
+
             pickerSearch = new TextFieldWidget(textRenderer, 0, 0, 100, 14, Text.empty());
             pickerSearch.setMaxLength(40);
             pickerSearch.setPlaceholder(Text.literal("Search blocks..."));
@@ -1837,11 +1845,42 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             return ROW_H;
         }
 
-        private static int measure(Panel p) {
+        private boolean panelMatches(Panel p, String q) {
+            return q.isEmpty() || p.title.toLowerCase(Locale.ROOT).contains(q);
+        }
+
+        private boolean settingMatches(Setting s, String q) {
+            if (q.isEmpty()) return true;
+            if (s.name.toLowerCase(Locale.ROOT).contains(q)) return true;
+            if (s instanceof LabelS l) {
+                try { return l.text.get().toLowerCase(Locale.ROOT).contains(q); }
+                catch (Throwable ignored) { return false; }
+            }
+            return false;
+        }
+
+        private boolean moduleMatches(Mod m, String q) {
+            if (q.isEmpty() || m.name.toLowerCase(Locale.ROOT).contains(q)) return true;
+            for (Setting s : m.settings) if (settingMatches(s, q)) return true;
+            return false;
+        }
+
+        private boolean showSetting(Mod m, Setting s, String q) {
+            if (q.isEmpty()) return m.open;
+            if (m.name.toLowerCase(Locale.ROOT).contains(q)) return true;
+            return settingMatches(s, q);
+        }
+
+        private int measure(Panel p, String q) {
             int h = 0;
             for (Mod m : p.mods) {
+                if (!panelMatches(p, q) && !moduleMatches(m, q)) continue;
                 h += ROW_H;
-                if (m.open) for (Setting s : m.settings) h += rowH(s);
+                if (q.isEmpty() ? m.open : true) {
+                    for (Setting s : m.settings) {
+                        if (showSetting(m, s, q)) h += rowH(s);
+                    }
+                }
             }
             return h;
         }
@@ -1871,9 +1910,19 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
             if (pendingOpenPicker) { pendingOpenPicker = false; openPicker(); }
 
-            // title
-            ctx.drawTextWithShadow(textRenderer, Text.literal("WATATAPS").formatted(Formatting.BOLD), 10, 8, ACCENT);
-            ctx.drawTextWithShadow(textRenderer, enabled ? "RUNNING" : "STOPPED", 10, 18, enabled ? GREEN : RED);
+            // Header + quick search. Search accepts module names and setting names.
+            ctx.drawTextWithShadow(textRenderer, Text.literal("WATATAPS").formatted(Formatting.BOLD), 10, 5, ACCENT);
+            ctx.drawTextWithShadow(textRenderer, enabled ? "RUNNING" : "STOPPED", 10, 17, enabled ? GREEN : RED);
+
+            menuSearch.visible = !pickerOpen;
+            if (!pickerOpen) {
+                int searchWidth = Math.min(300, Math.max(150, width - 210));
+                menuSearch.setX(150);
+                menuSearch.setY(5);
+                menuSearch.setWidth(searchWidth);
+                ctx.fill(147, 3, 151 + searchWidth, 23, BORDER);
+                menuSearch.render(ctx, mx, my, delta);
+            }
 
             drawPanels(ctx, mx, my);
 
@@ -1890,18 +1939,35 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
         }
 
         private void drawPanels(DrawContext ctx, int mx, int my) {
-            int n = panels.size();
+            String q = menuSearch.getText().trim().toLowerCase(Locale.ROOT);
+            List<Panel> visiblePanels = new ArrayList<>();
+            for (Panel p : panels) {
+                boolean hasMatch = panelMatches(p, q);
+                if (!hasMatch) {
+                    for (Mod m : p.mods) {
+                        if (moduleMatches(m, q)) { hasMatch = true; break; }
+                    }
+                }
+                if (hasMatch) visiblePanels.add(p);
+            }
+
+            int n = visiblePanels.size();
+            if (n == 0) {
+                ctx.drawTextWithShadow(textRenderer, "No matching modules/settings found", 12, 42, TXT_DIM);
+                return;
+            }
+
             int gap = 6;
-            int pw = MathHelper.clamp((width - 12 - gap * (n - 1)) / n, 84, 118);
+            int pw = MathHelper.clamp((width - 12 - gap * (n - 1)) / n, 84, 180);
             int total = n * pw + (n - 1) * gap;
             int sx = (width - total) / 2;
             int top = 30;
-            int maxView = height - top - HDR_H - 18;
+            int maxView = Math.max(40, height - top - HDR_H - 24);
 
             for (int i = 0; i < n; i++) {
-                Panel p = panels.get(i);
+                Panel p = visiblePanels.get(i);
                 int x = sx + i * (pw + gap);
-                int content = measure(p);
+                int content = measure(p, q);
                 int view = Math.min(content, maxView);
                 int maxScroll = Math.max(0, content - view);
                 p.scroll = MathHelper.clamp(p.scroll, 0, maxScroll);
@@ -1919,10 +1985,14 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                 clipY2 = vy2;
                 int y = vy1 - p.scroll;
                 for (Mod m : p.mods) {
-                    drawMod(ctx, m, x, y, pw, mx, my);
+                    if (!panelMatches(p, q) && !moduleMatches(m, q)) continue;
+
+                    boolean expanded = q.isEmpty() ? m.open : true;
+                    drawMod(ctx, m, x, y, pw, mx, my, !q.isEmpty());
                     y += ROW_H;
-                    if (m.open) {
+                    if (expanded) {
                         for (Setting s : m.settings) {
+                            if (!showSetting(m, s, q)) continue;
                             int h = rowH(s);
                             if (y + h > vy1 && y < vy2) drawSetting(ctx, s, x, y, pw, h, mx, my);
                             y += h;
@@ -1939,7 +2009,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             }
         }
 
-        private void drawMod(DrawContext ctx, Mod m, int x, int y, int pw, int mx, int my) {
+        private void drawMod(DrawContext ctx, Mod m, int x, int y, int pw, int mx, int my, boolean searching) {
             if (y + ROW_H <= clipY1 || y >= clipY2) return;
             boolean on = m.on != null && m.on.getAsBoolean();
             boolean hover = mx >= x && mx < x + pw && my >= Math.max(y, clipY1) && my < Math.min(y + ROW_H, clipY2);
@@ -1952,7 +2022,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(m.name, nameW), x + 6, y + 3, on ? ACCENT : TXT);
             if (hasSwitch) drawSwitch(ctx, x + pw - 22, y + 3, on);
             if (hasSettings) {
-                String sym = m.open ? "-" : "+";
+                String sym = (m.open || searching) ? "-" : "+";
                 int sxp = hasSwitch ? x + pw - 32 : x + pw - 12;
                 ctx.drawTextWithShadow(textRenderer, sym, sxp, y + 3, TXT_DIM);
             }
