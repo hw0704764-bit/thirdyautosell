@@ -32,7 +32,6 @@ import net.minecraft.client.network.ServerAddress;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.option.SimpleOption;
-import net.minecraft.client.sound.PositionedSoundInstance;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.ItemEntity;
@@ -851,7 +850,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             addDetectLog(mc, "PLAYER DETECTED: " + name + " | " + (int) Math.sqrt(mc.player.squaredDistanceTo(p))
                     + "m | " + (int) p.getX() + ", " + (int) p.getY() + ", " + (int) p.getZ(), true);
             if (detectSound) {
-                mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.BLOCK_NOTE_BLOCK_PLING.value(), 0.8f, 1.0f));
+                mc.player.playSound(SoundEvents.BLOCK_NOTE_BLOCK_PLING.value(), 1.0f, 1.0f);
             }
         }
 
