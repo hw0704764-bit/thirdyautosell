@@ -1868,6 +1868,9 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                     label(() -> detectLine(2)),
                     label(() -> detectLine(3)),
                     label(() -> detectLine(4)),
+                    label(() -> detectLine(5)),
+                    label(() -> detectLine(6)),
+                    label(() -> detectLine(7)),
                     new BtnS("Clear log", () -> "Clear log", () -> { detectLog.clear(); detectTotal = 0; })));
             ps.add(info);
 
@@ -1957,9 +1960,38 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
             s.set.accept(MathHelper.clamp(v, s.min, s.max));
         }
 
-        private static int rowH(Setting s) {
+        private int panelW = 150;
+
+        /** Splits a long text into several lines that fit maxW (breaks at spaces when possible, max 4 lines). */
+        private List<String> wrapText(String s, int maxW) {
+            List<String> out = new ArrayList<>();
+            if (s == null || s.isEmpty()) { out.add(""); return out; }
+            String rest = s;
+            while (!rest.isEmpty() && out.size() < 4) {
+                String part = textRenderer.trimToWidth(rest, Math.max(20, maxW));
+                if (part.isEmpty()) part = rest.substring(0, 1);
+                if (part.length() < rest.length()) {
+                    int sp = part.lastIndexOf(' ');
+                    if (sp > part.length() / 3) part = part.substring(0, sp);
+                }
+                out.add(part);
+                rest = rest.substring(part.length()).stripLeading();
+            }
+            return out;
+        }
+
+        private int labelWidth(LabelS l) {
+            return panelW - 14 - (l.color != null ? 14 : 0);
+        }
+
+        private int rowH(Setting s) {
             if (s instanceof TextS) return 25;
-            if (s instanceof LabelS) return 13;
+            if (s instanceof LabelS l) {
+                String t;
+                try { t = l.text.get(); } catch (Throwable ex) { t = ""; }
+                int lines = wrapText(t, labelWidth(l)).size();
+                return 3 + 10 * lines;
+            }
             if (s instanceof HeaderS) return 14;
             return ROW_H;
         }
@@ -2078,6 +2110,7 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
 
             int gap = 6;
             int pw = MathHelper.clamp((width - 12 - gap * (n - 1)) / n, 84, 180);
+            panelW = pw;
             int total = n * pw + (n - 1) * gap;
             int sx = (width - total) / 2;
             int top = 30;
@@ -2189,9 +2222,11 @@ public class ThirdyAutoSellClient implements ClientModInitializer {
                 ctx.drawTextWithShadow(textRenderer, txt, (ix1 + ix2) / 2 - textRenderer.getWidth(txt) / 2, y + 3, TXT);
                 addHit(ix1, y + 1, ix2, y + h - 1, btn -> { if (btn == 0) b.run.run(); }, null);
             } else if (s instanceof LabelS l) {
-                int tw = pw - 14 - (l.color != null ? 14 : 0);
-                ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(l.text.get(), tw), x + 8, y + 2, TXT_DIM);
-                if (l.color != null) ctx.fill(x + pw - 18, y + 2, x + pw - 6, y + h - 2, l.color.getAsInt() | 0xFF000000);
+                List<String> wrapped = wrapText(l.text.get(), labelWidth(l));
+                for (int li = 0; li < wrapped.size(); li++) {
+                    ctx.drawTextWithShadow(textRenderer, wrapped.get(li), x + 8, y + 2 + li * 10, TXT_DIM);
+                }
+                if (l.color != null) ctx.fill(x + pw - 18, y + 2, x + pw - 6, y + 12, l.color.getAsInt() | 0xFF000000);
             }
         }
 
