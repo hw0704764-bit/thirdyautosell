@@ -1,4 +1,163 @@
-                if (showTargetHealth) targetWidth = Math.max(targetWidth, 150);
+package thirdy.playernear;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.PlayerSkinDrawer;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
+import net.minecraft.client.network.PlayerListEntry;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.ActionResult;
+import net.minecraft.util.Identifier;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Properties;
+import java.util.UUID;
+
+/**
+ * Thirdy Player Near - Fabric client mod for Minecraft 1.21.11.
+ * Displays nearby players and a panel for the last player you attacked.
+ */
+public class ThirdyPlayerNearClient implements ClientModInitializer {
+    private static final String MOD_ID = "thirdyplayernear";
+
+    // Config defaults
+    private static int range = 64;
+    private static int targetSeconds = 8;
+    private static int maxNames = 8;
+    private static boolean showDistance = true;
+    private static boolean onlyTabList = false;
+    private static boolean anchorRight = true;
+    private static boolean showTargetHealth = true;
+    private static int posX = 6;
+    private static int posY = 30;
+
+    private static UUID targetId;
+    private static long targetUntil;
+    private static long lastBuildTime;
+    private static int nearCount;
+    private static final List<NearLine> nearLines = new ArrayList<>();
+
+    private record NearLine(String name, String distance) {}
+
+    private static final int WHITE = 0xFFFFFFFF;
+    private static final int MUTED = 0xFFB8C2D0;
+    private static final int GREEN = 0xFF55E69A;
+    private static final int YELLOW = 0xFFFFD166;
+    private static final int RED = 0xFFFF6B6B;
+    private static final int ACCENT = 0xFF65BFFF;
+    private static final int PANEL = 0xD9101722;
+    private static final int PANEL_TOP = 0xF01D2A3A;
+    private static final int BORDER = 0xFF34465C;
+
+    private static final EquipmentSlot[] ARMOR_SLOTS = {
+            EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET
+    };
+    private static final String[] ARMOR_NAMES = {"Helmet", "Chestplate", "Leggings", "Boots"};
+
+    @Override
+    public void onInitializeClient() {
+        loadConfig();
+
+        AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
+            if (world.isClient() && !player.isSpectator()
+                    && entity instanceof PlayerEntity victim && victim != player) {
+                targetId = victim.getUuid();
+                targetUntil = System.currentTimeMillis() + targetSeconds * 1000L;
+            }
+            return ActionResult.PASS;
+        });
+
+        // Use the modern Fabric HUD API instead of deprecated HudRenderCallback.
+        HudElementRegistry.attachElementBefore(
+                VanillaHudElements.CHAT,
+                Identifier.of(MOD_ID, "player_near_hud"),
+                ThirdyPlayerNearClient::render
+        );
+    }
+
+    private static int durabilityPercent(ItemStack stack) {
+        int max = stack.getMaxDamage();
+        if (max <= 0) return 100;
+        return Math.max(0, (max - stack.getDamage()) * 100 / max);
+    }
+
+    private static int durabilityColor(int percent) {
+        if (percent > 60) return GREEN;
+        if (percent > 30) return YELLOW;
+        return RED;
+    }
+
+    private static String durabilityText(ItemStack stack) {
+        int max = stack.getMaxDamage();
+        int remaining = Math.max(0, max - stack.getDamage());
+        return remaining + "/" + max + "  " + durabilityPercent(stack) + "%";
+    }
+
+    private static void rebuildNear(MinecraftClient mc) {
+        if (mc.player == null || mc.world == null) return;
+
+        List<AbstractClientPlayerEntity> players = new ArrayList<>();
+        for (AbstractClientPlayerEntity other : mc.world.getPlayers()) {
+            if (other == mc.player || other.isSpectator() || !other.isAlive()) continue;
+            double distance = mc.player.distanceTo(other);
+            if (distance > range) continue;
+            if (onlyTabList && (mc.getNetworkHandler() == null
+                    || mc.getNetworkHandler().getPlayerListEntry(other.getUuid()) == null)) continue;
+            players.add(other);
+        }
+
+        players.sort(Comparator.comparingDouble(mc.player::distanceTo));
+        nearCount = players.size();
+        nearLines.clear();
+
+        int limit = Math.min(players.size(), maxNames);
+        for (int i = 0; i < limit; i++) {
+            AbstractClientPlayerEntity other = players.get(i);
+            String distance = showDistance
+                    ? Math.round(mc.player.distanceTo(other)) + "m"
+                    : "";
+            nearLines.add(new NearLine(other.getName().getString(), distance));
+        }
+        if (players.size() > maxNames) {
+            nearLines.add(new NearLine("+" + (players.size() - maxNames) + " more", ""));
+        }
+    }
+
+    private static void render(DrawContext context, net.minecraft.client.render.RenderTickCounter tickCounter) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.player == null || mc.world == null || mc.options.hudHidden) return;
+
+        try {
+            long now = System.currentTimeMillis();
+            if (now - lastBuildTime >= 200) {
+                rebuildNear(mc);
+                lastBuildTime = now;
+            }
+
+            TextRenderer text = mc.textRenderer;
+            PlayerEntity target = targetId != null && now < targetUntil
+                    ? mc.world.getPlayerByUuid(targetId) : null;
+            if (target != null && !target.isAlive()) target = null;
+
+            int nearWidth = text.getWidth("NEARBY PLAYERS  " + nearCount) + 20;
+            for (NearLine line : nearLines) {
+                int lineWidth = text.getWidth(line.name()) + (line.distance().isEmpty()
+                        ? 0 : 8 + text.getWidth(line.distance()));                if (showTargetHealth) targetWidth = Math.max(targetWidth, 150);
                 targetHeight = 25 + 5 * 18 + (showTargetHealth ? 17 : 0) + 5;
             }
 
